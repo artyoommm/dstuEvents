@@ -7,6 +7,7 @@
 3. [Выбор ПО](#3-выбор-по)
 4. [Схемы взаимодействий](#4-схемы-взаимодействий)
 5. [Контракты API](#5-контракты-api)
+6. [CI/CD](#6-cicd)
 
 ---
 
@@ -421,3 +422,24 @@
 | `attendance.no_show` | `attendance` | attendance | profile | `#/components/messages/AttendanceNoShow` |
 | `event.published` | `events` | event | notification | `#/components/messages/EventPublished` |
 | `event.cancelled` | `events` | event | registration, notification | `#/components/messages/EventCancelled` |
+
+---
+
+## 6. CI/CD
+
+Я настроил [workflow в GitHub Actions](https://github.com/artyoommm/dstuEvents/actions/workflows/ci.yml) для push и pull request в `main`.
+
+1. GitHub устанавливает зависимости, проверяет синтаксис Python и запускает `pytest`.
+2. После тестов матрица собирает Docker-образы пяти сервисов.
+3. Если сборка прошла после push в `main`, публикуется образ `registration-service` в GHCR.
+
+Чтобы проверить прогон, открой workflow и выбери запуск для нужного коммита. Для локальной проверки нужны Python 3.11 и запущенный Docker.
+
+```sh
+python -m pip install -r requirements.txt
+python -m compileall -q services gateway shared
+python -m pytest -q
+docker compose build event-service registration-service attendance-service profile-service notification-service
+```
+
+Подробнее о настройке в [docs/cicd.md](docs/cicd.md).
