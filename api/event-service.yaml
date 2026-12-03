@@ -225,7 +225,7 @@ paths:
                 expiresAt: "2026-10-14T12:15:00Z"
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: Свободных мест нет
+          description: Нет свободных мест, мероприятие не опубликовано или для регистрации уже есть бронь.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -333,7 +333,7 @@ components:
         instance:      { type: string }
         correlationId: { type: string, format: uuid }
       example:
-        type: "https://dstu-events.local/errors/conflict"
+        type: "https://dstu-events.local/errors/no-seats-available"
         title: "No seats available"
         status: 409
         detail: "Event 9a4d1e2c-6b7f-4a08-b3c5-0e1f2d3c4b5a has no free seats"

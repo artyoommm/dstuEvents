@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from shared.database import connect
 from shared.idempotency import ensure_table, get_cached, save, request_hash
 from shared.logging import configure_logging
-from shared.problems import ProblemException, install_problem_handlers
+from shared.problems import EVENT_NOT_PUBLISHED, NO_SEATS_AVAILABLE, ProblemException, install_problem_handlers
 from shared.rabbit import RabbitBus
 from shared.events import TOPIC_EVENT_PUBLISHED, TOPIC_EVENT_CANCELLED, make_envelope
 
@@ -253,8 +253,15 @@ async def publish_event(
     row = conn.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
     if not row: raise ProblemException(404, "Event not found")
 
-    conn.execute("UPDATE events SET status='PUBLISHED', updated_at=? WHERE id=?", (_now_iso(), event_id))
-    conn.commit()
+    if row["status"] == "PUBLISHED":
+        return _event_to_dict(row)
+    with conn:
+        updated = conn.execute(
+            "UPDATE events SET status='PUBLISHED', updated_at=? WHERE id=? AND status='DRAFT'",
+            (_now_iso(), event_id),
+        )
+        if updated.rowcount == 0:
+            raise ProblemException(409, "Only draft events can be published")
 
     venue = conn.execute("SELECT * FROM venues WHERE id=?", (row["venue_id"],)).fetchone()
     env = make_envelope(TOPIC_EVENT_PUBLISHED, {
@@ -279,8 +286,12 @@ async def cancel_event(
     if not conn.execute("SELECT 1 FROM events WHERE id=?", (event_id,)).fetchone():
         raise ProblemException(404, "Event not found")
 
-    conn.execute("UPDATE events SET status='CANCELLED', updated_at=? WHERE id=?", (_now_iso(), event_id))
-    conn.commit()
+    with conn:
+        conn.execute(
+            "UPDATE events SET status='CANCELLED', seats_reserved=0, updated_at=? WHERE id=?",
+            (_now_iso(), event_id),
+        )
+        conn.execute("DELETE FROM seat_reservations WHERE event_id=?", (event_id,))
 
     env = make_envelope(TOPIC_EVENT_CANCELLED, {"eventId": event_id, "reason": "ADMIN_CANCELLED"},
                         x_correlation_id or "")
@@ -300,30 +311,34 @@ async def reserve_seat(
         idempotency_key: str = Header(..., alias="Idempotency-Key")
 ):
     r_hash = request_hash(req.model_dump())
-    cached = get_cached(conn, idempotency_key, r_hash)
-    if cached:
-        return JSONResponse(content=json.loads(cached[0]), status_code=cached[1])
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cached = get_cached(conn, idempotency_key, r_hash)
+        row = conn.execute("SELECT status FROM events WHERE id=?", (event_id,)).fetchone()
+        if not row:
+            raise ProblemException(404, "Event not found")
+        if row["status"] != "PUBLISHED":
+            raise ProblemException(409, "Event is not published", f"Status is {row['status']}", EVENT_NOT_PUBLISHED)
+        if cached:
+            body, code = cached
+            result = json.loads(body)
+            if result["eventId"] != event_id:
+                raise ProblemException(422, "Idempotency key mismatch")
+            return JSONResponse(content=result, status_code=code)
+        if conn.execute("SELECT 1 FROM seat_reservations WHERE registration_id=?", (req.registrationId,)).fetchone():
+            raise ProblemException(409, "Registration already has a seat reservation")
+        cur = conn.execute(
+            "UPDATE events SET seats_reserved = seats_reserved + 1 WHERE id=? AND seats_reserved < seat_limit", (event_id,))
+        if cur.rowcount == 0:
+            raise ProblemException(409, "No seats available", f"Event {event_id} has no free seats", NO_SEATS_AVAILABLE)
 
-    row = conn.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
-    if not row: raise ProblemException(404, "Event not found")
-    if row["status"] != "PUBLISHED":
-        raise ProblemException(409, "Event is not published", f"Status is {row['status']}")
-
-    cur = conn.execute(
-        "UPDATE events SET seats_reserved = seats_reserved + 1 WHERE id=? AND seats_reserved < seat_limit", (event_id,))
-    if cur.rowcount == 0:
-        conn.rollback()
-        raise ProblemException(409, "No seats available", f"Event {event_id} has no free seats")
-
-    now = _now_iso()
-    expires_iso = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + 900, tz=timezone.utc).isoformat()
-    conn.execute(
-        "INSERT OR REPLACE INTO seat_reservations (registration_id, event_id, student_id, reserved_at, expires_at) VALUES (?,?,?,?,?)",
-        (req.registrationId, event_id, req.studentId, now, expires_iso))
-    conn.commit()
-
-    result = {"eventId": event_id, "registrationId": req.registrationId, "reservedAt": now, "expiresAt": expires_iso}
-    save(conn, idempotency_key, r_hash, json.dumps(result), 200)
+        now = _now_iso()
+        expires_iso = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() + 900, tz=timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO seat_reservations (registration_id, event_id, student_id, reserved_at, expires_at) VALUES (?,?,?,?,?)",
+            (req.registrationId, event_id, req.studentId, now, expires_iso))
+        result = {"eventId": event_id, "registrationId": req.registrationId, "reservedAt": now, "expiresAt": expires_iso}
+        save(conn, idempotency_key, r_hash, json.dumps(result), 200)
     return result
 
 
@@ -338,15 +353,16 @@ async def release_seat(
     if cached:
         return JSONResponse(content=json.loads(cached[0]), status_code=cached[1])
 
-    reservation = conn.execute("SELECT * FROM seat_reservations WHERE registration_id=?",
-                               (req.registrationId,)).fetchone()
-    if not reservation: raise ProblemException(404, "Reservation not found")
-
-    conn.execute("UPDATE events SET seats_reserved = MAX(seats_reserved - 1, 0) WHERE id=?", (event_id,))
-    conn.execute("DELETE FROM seat_reservations WHERE registration_id=?", (req.registrationId,))
-    conn.commit()
-
-    result = {"eventId": event_id, "registrationId": req.registrationId, "reservedAt": reservation["reserved_at"],
-              "expiresAt": reservation["expires_at"]}
-    save(conn, idempotency_key, r_hash, json.dumps(result), 200)
+    with conn:
+        reservation = conn.execute(
+            "DELETE FROM seat_reservations WHERE registration_id=? AND event_id=? AND student_id=? "
+            "RETURNING reserved_at, expires_at",
+            (req.registrationId, event_id, req.studentId),
+        ).fetchone()
+        if not reservation:
+            raise ProblemException(404, "Reservation not found")
+        conn.execute("UPDATE events SET seats_reserved = MAX(seats_reserved - 1, 0) WHERE id=?", (event_id,))
+        result = {"eventId": event_id, "registrationId": req.registrationId, "reservedAt": reservation["reserved_at"],
+                  "expiresAt": reservation["expires_at"]}
+        save(conn, idempotency_key, r_hash, json.dumps(result), 200)
     return result

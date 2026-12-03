@@ -6,6 +6,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel
 
 
+EVENT_NOT_PUBLISHED = "https://dstu-events.local/errors/event-not-published"
+NO_SEATS_AVAILABLE = "https://dstu-events.local/errors/no-seats-available"
+
+
 class ProblemDetail(BaseModel):
     type: str = "about:blank"
     title: str

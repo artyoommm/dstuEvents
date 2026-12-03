@@ -73,7 +73,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '409':
-          description: Посещение уже отмечено (идемпотентность)
+          description: Посещение уже отмечено, регистрация не подтверждена или относится к другому мероприятию.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
@@ -125,7 +125,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Отметка уже существует
+          description: Отметка уже существует, регистрация не подтверждена или относится к другому мероприятию.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
@@ -19,7 +20,7 @@ from shared.events import (
 )
 from shared.idempotency import ensure_table, get_cached, save, request_hash
 from shared.logging import configure_logging
-from shared.problems import ProblemException, install_problem_handlers
+from shared.problems import EVENT_NOT_PUBLISHED, NO_SEATS_AVAILABLE, ProblemException, install_problem_handlers
 from shared.rabbit import RabbitBus
 
 configure_logging("registration-service")
@@ -31,6 +32,7 @@ PROFILE_URL = os.getenv("PROFILE_SERVICE_URL", "http://localhost:8004")
 
 conn = connect(DB_PATH)
 conn.executescript("""
+BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS registrations (
     id TEXT PRIMARY KEY,
     event_id TEXT NOT NULL,
@@ -41,13 +43,16 @@ CREATE TABLE IF NOT EXISTS registrations (
     created_at TEXT NOT NULL,
     expires_at TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS uq_reg_event_student ON registrations(event_id, student_id);
+DROP INDEX IF EXISTS uq_reg_event_student;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_reg_event_student ON registrations(event_id, student_id)
+    WHERE status IN ('PENDING','CONFIRMED','WAITLISTED');
 CREATE TABLE IF NOT EXISTS processed_events (
     event_id TEXT PRIMARY KEY,
     processed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cancelled_events (event_id TEXT PRIMARY KEY);
+COMMIT;
 """)
-conn.commit()
 ensure_table(conn)
 
 bus = RabbitBus()
@@ -64,10 +69,12 @@ async def _upstream(method: str, url: str, **kwargs):
         if r.status_code >= 400:
             try:
                 b = r.json()
-                raise ProblemException(r.status_code, b.get("title", "Upstream error"),
-                                       b.get("detail"), b.get("type", "about:blank"))
-            except Exception:
+            except ValueError:
+                b = None
+            if not isinstance(b, dict):
                 raise ProblemException(r.status_code, "Upstream error", r.text[:200])
+            raise ProblemException(r.status_code, b.get("title", "Upstream error"),
+                                   b.get("detail"), b.get("type", "about:blank"))
         return r.json()
 
 
@@ -84,8 +91,12 @@ async def _reserve_with_retry(event_id: str, student_id: str, reg_id: str):
                 json={"studentId": student_id, "registrationId": reg_id},
             )
         except ProblemException as e:
-            if e.problem.status == 409:
-                return None  # мест нет → waitlist
+            # An older event-service identifies the same condition by its title.
+            if e.problem.status == 409 and (e.problem.type == NO_SEATS_AVAILABLE or (
+                    e.problem.type == "about:blank" and e.problem.title == "No seats available")):
+                return None
+            if e.problem.status < 500:
+                raise
             last_err = e
             log.warning("reserve attempt %d failed: %s", attempt + 1, e.problem.title)
     raise last_err
@@ -107,18 +118,20 @@ async def _release_seat(event_id: str, student_id: str, reg_id: str, reason: str
 # --- Асинхронные обработчики (Слушаем event.cancelled) ---
 async def handle_event_cancelled(topic: str, envelope: dict):
     env_id = envelope.get("eventId")
-    if conn.execute("SELECT 1 FROM processed_events WHERE event_id=?", (env_id,)).fetchone():
-        return
-
     event_id = envelope["payload"]["eventId"]
-    rows = conn.execute(
-        "SELECT * FROM registrations WHERE event_id=? AND status IN ('CONFIRMED','PENDING','WAITLISTED')",
-        (event_id,),
-    ).fetchall()
     now = datetime.now(timezone.utc).isoformat()
+    with conn:
+        processed = conn.execute("INSERT OR IGNORE INTO processed_events VALUES (?,?)", (env_id, now))
+        if processed.rowcount == 0:
+            return
+        conn.execute("INSERT OR IGNORE INTO cancelled_events VALUES (?)", (event_id,))
+        rows = conn.execute(
+            "UPDATE registrations SET status='CANCELLED' "
+            "WHERE event_id=? AND status IN ('CONFIRMED','PENDING','WAITLISTED') RETURNING *",
+            (event_id,),
+        ).fetchall()
 
     for r in rows:
-        conn.execute("UPDATE registrations SET status='CANCELLED' WHERE id=?", (r["id"],))
         try:
             await bus.publish(TOPIC_REGISTRATION_CANCELLED,
                               make_envelope(TOPIC_REGISTRATION_CANCELLED, {
@@ -128,8 +141,6 @@ async def handle_event_cancelled(topic: str, envelope: dict):
         except Exception:
             log.exception("publish registration.cancelled failed")
 
-    conn.execute("INSERT INTO processed_events (event_id, processed_at) VALUES (?,?)", (env_id, now))
-    conn.commit()
     log.info("event.cancelled processed: %d registrations cancelled", len(rows))
 
 
@@ -143,9 +154,12 @@ async def _ttl_loop():
                 "SELECT * FROM registrations WHERE status='PENDING' AND expires_at < ?", (now,)
             ).fetchall()
             for r in rows:
-                conn.execute("UPDATE registrations SET status='EXPIRED' WHERE id=?", (r["id"],))
-                conn.commit()
-                await _release_seat(r["event_id"], r["student_id"], r["id"], "EXPIRED")
+                with conn:
+                    updated = conn.execute(
+                        "UPDATE registrations SET status='EXPIRED' WHERE id=? AND status='PENDING'", (r["id"],),
+                    )
+                if updated.rowcount:
+                    await _release_seat(r["event_id"], r["student_id"], r["id"], "EXPIRED")
         except Exception:
             log.exception("ttl loop error")
 
@@ -193,6 +207,23 @@ def _paginate(items, page, size):
             "totalElements": total, "totalPages": total_pages}
 
 
+def _ensure_event_not_cancelled(event_id: str):
+    if conn.execute("SELECT 1 FROM cancelled_events WHERE event_id=?", (event_id,)).fetchone():
+        raise ProblemException(409, "Event is not published", "Status is CANCELLED", EVENT_NOT_PUBLISHED)
+
+
+def _cached_registration(idempotency_key: str, request_digest: str):
+    cached = get_cached(conn, idempotency_key, request_digest)
+    if cached is None:
+        return None
+    body, code = cached
+    registration = json.loads(body)
+    row = conn.execute("SELECT status FROM registrations WHERE id=?", (registration["id"],)).fetchone()
+    if row is None or row["status"] in ("CANCELLED", "EXPIRED", "REJECTED"):
+        raise ProblemException(409, "Registration is no longer active")
+    return JSONResponse(content=registration, status_code=code)
+
+
 # --- Публичные эндпоинты ---
 @app.post("/api/v1/registrations", status_code=201)
 async def create_registration(
@@ -202,10 +233,13 @@ async def create_registration(
         x_correlation_id: Optional[str] = Header(None, alias="X-Correlation-Id"),
 ):
     r_hash = request_hash({**req.model_dump(), "studentId": x_student_id})
-    cached = get_cached(conn, idempotency_key, r_hash)
+    _ensure_event_not_cancelled(req.eventId)
+    cached = _cached_registration(idempotency_key, r_hash)
     if cached:
-        body, code = cached
-        return JSONResponse(content=json.loads(body), status_code=code)
+        event = await _upstream("GET", f"{EVENT_URL}/api/v1/events/{req.eventId}")
+        if event["status"] != "PUBLISHED":
+            raise ProblemException(409, "Event is not published", f"Status is {event['status']}", EVENT_NOT_PUBLISHED)
+        return _cached_registration(idempotency_key, r_hash)
 
     # ШАГ 1: Проверяем статус студента (profile-service)
     profile = await _upstream("GET", f"{PROFILE_URL}/internal/v1/students/{x_student_id}")
@@ -217,58 +251,50 @@ async def create_registration(
     reserve = await _reserve_with_retry(req.eventId, x_student_id, reg_id)
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
-
-    if reserve is None:
-        # Мест нет → добавляем в лист ожидания
-        max_pos = conn.execute(
-            "SELECT COALESCE(MAX(waitlist_position), 0) FROM registrations WHERE event_id=? AND status='WAITLISTED'",
-            (req.eventId,),
-        ).fetchone()[0]
-        position = max_pos + 1
-        try:
-            conn.execute(
-                "INSERT INTO registrations (id, event_id, student_id, status, waitlist_position, created_at) "
-                "VALUES (?,?,?,?,?,?)",
-                (reg_id, req.eventId, x_student_id, "WAITLISTED", position, now_iso),
-            )
-            conn.commit()
-        except Exception:
-            raise ProblemException(409, "Already registered for this event")
-
-        result = {"id": reg_id, "eventId": req.eventId, "studentId": x_student_id,
-                  "status": "WAITLISTED", "waitlistPosition": position, "createdAt": now_iso}
-        save(conn, idempotency_key, r_hash, json.dumps(result), 202)
-        await bus.publish(TOPIC_REGISTRATION_WAITLISTED, make_envelope(TOPIC_REGISTRATION_WAITLISTED, {
-            "registrationId": reg_id, "studentId": x_student_id, "eventId": req.eventId, "position": position,
-        }, x_correlation_id or ""))
-        return JSONResponse(content=result, status_code=202)
-
-    # ШАГ 3: Создаем запись локально
-    qr_token = f"QR-{req.eventId[:8]}-{uuid.uuid4().hex[:8]}"
+    result = {"id": reg_id, "eventId": req.eventId, "studentId": x_student_id, "createdAt": now_iso}
+    payload = {"registrationId": reg_id, "studentId": x_student_id, "eventId": req.eventId}
     try:
-        conn.execute(
-            "INSERT INTO registrations (id, event_id, student_id, status, qr_token, created_at, expires_at) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (reg_id, req.eventId, x_student_id, "CONFIRMED", qr_token, now_iso,
-             (now + timedelta(minutes=15)).isoformat()),
-        )
-        conn.commit()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _ensure_event_not_cancelled(req.eventId)
+            cached = _cached_registration(idempotency_key, r_hash)
+            if cached is None:
+                position = qr_token = expires_at = None
+                if reserve is None:
+                    position = conn.execute(
+                        "SELECT COALESCE(MAX(waitlist_position), 0) + 1 FROM registrations "
+                        "WHERE event_id=? AND status='WAITLISTED'", (req.eventId,),
+                    ).fetchone()[0]
+                    status, code, topic = "WAITLISTED", 202, TOPIC_REGISTRATION_WAITLISTED
+                    result.update(status=status, waitlistPosition=position)
+                    payload["position"] = position
+                else:
+                    qr_token = f"QR-{req.eventId[:8]}-{uuid.uuid4().hex[:8]}"
+                    expires_at = (now + timedelta(minutes=15)).isoformat()
+                    status, code, topic = "CONFIRMED", 201, TOPIC_REGISTRATION_CONFIRMED
+                    result.update(status=status, qrToken=qr_token)
+                    payload.update(qrToken=qr_token, studentEmail=profile.get("email"))
+                conn.execute(
+                    "INSERT INTO registrations (id, event_id, student_id, status, qr_token, waitlist_position, "
+                    "created_at, expires_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (reg_id, req.eventId, x_student_id, status, qr_token, position, now_iso, expires_at),
+                )
+                save(conn, idempotency_key, r_hash, json.dumps(result), code)
+    except sqlite3.IntegrityError as exc:
+        if reserve is not None:
+            await _release_seat(req.eventId, x_student_id, reg_id, "CANCELLED_BY_STUDENT")
+        raise ProblemException(409, "Already registered for this event") from exc
     except Exception:
-        # КОМПЕНСАЦИЯ: если локальная запись упала, освобождаем место
-        await _release_seat(req.eventId, x_student_id, reg_id, "CANCELLED_BY_STUDENT")
-        raise ProblemException(409, "Already registered for this event")
+        if reserve is not None:
+            await _release_seat(req.eventId, x_student_id, reg_id, "CANCELLED_BY_STUDENT")
+        raise
+    if cached is not None:
+        if reserve is not None:
+            await _release_seat(req.eventId, x_student_id, reg_id, "CANCELLED_BY_STUDENT")
+        return cached
 
-    result = {"id": reg_id, "eventId": req.eventId, "studentId": x_student_id,
-              "status": "CONFIRMED", "qrToken": qr_token, "createdAt": now_iso}
-
-    # ШАГ 4: Отправляем событие об успехе
-    await bus.publish(TOPIC_REGISTRATION_CONFIRMED, make_envelope(TOPIC_REGISTRATION_CONFIRMED, {
-        "registrationId": reg_id, "studentId": x_student_id, "eventId": req.eventId,
-        "qrToken": qr_token, "studentEmail": profile.get("email"),
-    }, x_correlation_id or ""))
-
-    save(conn, idempotency_key, r_hash, json.dumps(result), 201)
-    return result
+    await bus.publish(topic, make_envelope(topic, payload, x_correlation_id or ""))
+    return JSONResponse(content=result, status_code=code)
 
 
 @app.get("/api/v1/registrations/my")
@@ -309,9 +335,15 @@ async def cancel_registration(reg_id: str, x_student_id: str = Header(..., alias
 @app.get("/internal/v1/registrations/by-qr/{token}")
 async def get_by_qr(token: str):
     row = conn.execute("SELECT * FROM registrations WHERE qr_token=?", (token,)).fetchone()
-    if not row: raise ProblemException(404, "Registration not found by QR")
-    if row["status"] == "CANCELLED": raise ProblemException(410, "QR token revoked")
-    return _reg_dict(row)
+    if not row:
+        raise ProblemException(404, "Registration not found by QR")
+    if row["status"] == "CANCELLED":
+        raise ProblemException(410, "QR token revoked")
+    event = await _upstream("GET", f"{EVENT_URL}/api/v1/events/{row['event_id']}")
+    current = conn.execute("SELECT * FROM registrations WHERE id=?", (row["id"],)).fetchone()
+    if event["status"] == "CANCELLED" or current["status"] == "CANCELLED":
+        raise ProblemException(410, "QR token revoked")
+    return _reg_dict(current)
 
 
 @app.get("/internal/v1/registrations/{reg_id}")

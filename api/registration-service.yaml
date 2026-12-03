@@ -82,7 +82,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '409':
-          description: Уже зарегистрирован на это мероприятие
+          description: Мероприятие закрыто для записи, есть активная регистрация или прежняя регистрация по тому же ключу уже закрыта.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }

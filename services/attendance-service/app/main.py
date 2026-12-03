@@ -109,6 +109,8 @@ async def scan_qr(
 
     if reg["status"] != "CONFIRMED":
         raise ProblemException(409, "Registration not confirmed", f"Status: {reg['status']}")
+    if reg["eventId"] != req.eventId:
+        raise ProblemException(409, "Registration belongs to a different event")
 
     aid = str(uuid.uuid4())
     now = _now_iso()
@@ -149,25 +151,41 @@ async def mark_no_show(
         return JSONResponse(content=json.loads(body), status_code=code)
 
     async with httpx.AsyncClient(timeout=5) as c:
-        r = await c.get(f"{REG_URL}/internal/v1/registrations/{req.registrationId}")
+        try:
+            r = await c.get(f"{REG_URL}/internal/v1/registrations/{req.registrationId}")
+        except httpx.RequestError as exc:
+            raise ProblemException(503, "Registration service unavailable", str(exc)) from exc
         if r.status_code == 404:
             raise ProblemException(404, "Registration not found")
+        if r.status_code >= 400:
+            raise ProblemException(r.status_code, "Registration service error", r.text[:200])
         reg = r.json()
+
+    if reg["status"] != "CONFIRMED":
+        raise ProblemException(409, "Registration not confirmed", f"Status: {reg['status']}")
+    if reg["eventId"] != req.eventId:
+        raise ProblemException(409, "Registration belongs to a different event")
 
     aid = str(uuid.uuid4())
     now = _now_iso()
-    try:
-        conn.execute(
-            "INSERT INTO attendance (id, event_id, student_id, registration_id, qr_token, status, marked_at, marked_by) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (aid, req.eventId, reg["studentId"], req.registrationId, None, "NO_SHOW", now, req.markedBy),
-        )
-        conn.commit()
-    except Exception:
-        raise ProblemException(409, "Already marked")
-
     result = {"id": aid, "eventId": req.eventId, "studentId": reg["studentId"],
               "registrationId": req.registrationId, "status": "NO_SHOW", "markedAt": now, "markedBy": req.markedBy}
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cached = get_cached(conn, idempotency_key, r_hash)
+        if cached:
+            body, code = cached
+            return JSONResponse(content=json.loads(body), status_code=code)
+        inserted = conn.execute(
+            "INSERT INTO attendance (id, event_id, student_id, registration_id, qr_token, status, marked_at, marked_by) "
+            "SELECT ?,?,?,?,NULL,'NO_SHOW',?,? WHERE NOT EXISTS ("
+            "SELECT 1 FROM attendance WHERE registration_id=? AND event_id=? AND status='NO_SHOW')",
+            (aid, req.eventId, reg["studentId"], req.registrationId, now, req.markedBy,
+             req.registrationId, req.eventId),
+        )
+        if inserted.rowcount == 0:
+            raise ProblemException(409, "Already marked")
+        save(conn, idempotency_key, r_hash, json.dumps(result), 201)
 
     try:
         await bus.publish(TOPIC_ATTENDANCE_NO_SHOW, make_envelope(TOPIC_ATTENDANCE_NO_SHOW, {
@@ -176,7 +194,6 @@ async def mark_no_show(
     except Exception:
         log.exception("publish attendance.no_show failed")
 
-    save(conn, idempotency_key, r_hash, json.dumps(result), 201)
     return result
 
 
